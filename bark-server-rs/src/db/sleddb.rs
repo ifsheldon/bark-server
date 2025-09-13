@@ -3,6 +3,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use sled::{Config, Db, IVec, Tree};
 
+// Corresponds to Go: database/bbolt.go (BboltDB implementation)
 use super::Database;
 
 pub struct SledDb {

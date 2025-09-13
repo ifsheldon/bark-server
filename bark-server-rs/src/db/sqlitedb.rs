@@ -3,6 +3,7 @@ use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 
+// Corresponds to Go: database/mysql.go (SQL RDBMS implementation; ported to SQLite)
 use super::Database;
 
 pub struct SqliteDb {

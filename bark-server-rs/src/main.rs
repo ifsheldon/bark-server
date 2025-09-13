@@ -207,6 +207,7 @@ async fn info_handler(State(state): State<AppState>) -> Json<serde_json::Value> 
     }))
 }
 
+// Corresponds to Go: route_register.go -> doRegister
 async fn register_handler(
     State(state): State<AppState>,
     Json(req): Json<RegisterReq>,
@@ -246,6 +247,7 @@ async fn register_handler(
     (StatusCode::OK, Json(CommonResp::success(Some(data))))
 }
 
+// Corresponds to Go: route_push.go -> routeDoPushV2 and push
 async fn push_handler(
     State(state): State<AppState>,
     Query(mut q): Query<HashMap<String, String>>, // merge query into body
@@ -266,6 +268,12 @@ async fn push_handler(
     }
     if req.sound.is_none() {
         req.sound = q.remove("sound");
+    }
+    // Normalize sound suffix like Go: if provided and doesn't end with .caf, append it
+    if let Some(s) = req.sound.as_mut() {
+        if !s.ends_with(".caf") {
+            s.push_str(".caf");
+        }
     }
 
     // Batch push

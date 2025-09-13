@@ -1,3 +1,4 @@
+// Corresponds to Go: apns/apns.go (Push and payload handling)
 use anyhow::{Context, Result};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::{Client, StatusCode};
@@ -99,45 +100,65 @@ pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Re
     let empty_alert = msg.title.as_deref().unwrap_or("").is_empty()
         && msg.subtitle.as_deref().unwrap_or("").is_empty()
         && msg.body.as_deref().unwrap_or("").is_empty();
-    let background = delete_flag || empty_alert;
+    // Follow Go behavior: background only for delete; empty alerts become a visible alert with default body
+    let background = delete_flag;
 
     let mut aps = Aps::default();
     if background {
         aps.content_available = Some(1);
     } else {
+        let body = if empty_alert {
+            Some("Empty Message")
+        } else {
+            msg.body.as_deref()
+        };
         let alert = ApsAlert {
             title: msg.title.as_deref(),
             subtitle: msg.subtitle.as_deref(),
-            body: msg.body.as_deref(),
+            body,
         };
         aps.alert = Some(alert);
         aps.sound = msg.sound.as_deref();
         aps.mutable_content = Some(1);
+        aps.category = Some("myNotificationCategory");
         if let Some(serde_json::Value::String(group)) = msg.ext.get("group") {
             aps.thread_id = Some(group);
         }
     }
 
-    let payload = Payload {
-        aps,
-        ext: msg.ext.clone(),
-    };
+    // Lowercase custom keys and stringify values (Go: pl.Custom(strings.ToLower(k), fmt.Sprintf("%v", v)))
+    let mut ext_map = serde_json::Map::new();
+    for (k, v) in msg.ext.iter() {
+        let key = k.to_lowercase();
+        let val = match v {
+            serde_json::Value::String(s) => serde_json::Value::String(s.clone()),
+            _ => serde_json::Value::String(v.to_string()),
+        };
+        ext_map.insert(key, val);
+    }
+    let payload = Payload { aps, ext: ext_map };
 
     // APNs endpoint
     let url = format!("https://api.push.apple.com/3/device/{}", device_token);
     let client = Client::builder()
-        .http2_prior_knowledge()
         .http2_keep_alive_timeout(Duration::from_secs(30))
         .build()?;
     let push_type = if background { "background" } else { "alert" };
-    let resp = client
+    let mut req = client
         .post(&url)
         .header("authorization", format!("bearer {}", jwt))
         .header("apns-topic", &cfg.topic)
         .header("apns-push-type", push_type)
-        .json(&payload)
-        .send()
-        .await?;
+        .json(&payload);
+    if let Some(id) = msg.id.as_deref() {
+        req = req.header("apns-collapse-id", id);
+    }
+    let expiration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::from_secs(0))
+        + Duration::from_secs(24 * 60 * 60);
+    req = req.header("apns-expiration", expiration.as_secs().to_string());
+    let resp = req.send().await?;
 
     let status = resp.status();
     let reason = if status != StatusCode::OK {

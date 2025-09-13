@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+// Corresponds to Go: database/database.go (Database interface)
 use async_trait::async_trait;
 
 #[async_trait]
