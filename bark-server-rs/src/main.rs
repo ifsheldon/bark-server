@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod apns;
 mod db;
 #[cfg(not(feature = "sqlite"))]
 use db::sleddb::SledDb;
@@ -248,10 +249,25 @@ async fn push_handler(
         }
     };
     match state.db.device_token_by_key(&key).await {
-        Ok(_token) => (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(CommonResp::failed(501, "push not implemented yet")),
-        ),
+        Ok(token) => {
+            let msg = apns::PushMessage {
+                id: req
+                    .ext
+                    .get("id")
+                    .and_then(|v| v.as_str().map(|s| s.to_string())),
+                title: req.title,
+                subtitle: req.subtitle,
+                body: req.body,
+                sound: req.sound,
+                ext: req.ext,
+            };
+            let cfg = apns::ApnsConfig::default();
+            let _ = apns::send(&cfg, &token, &msg).await; // TODO: map result to HTTP status
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(CommonResp::failed(501, "push not implemented yet")),
+            )
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(CommonResp::failed(
