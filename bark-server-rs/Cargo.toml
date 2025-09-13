@@ -21,6 +21,7 @@ anyhow = "1"
 thiserror = "1"
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
+serde_with = "3"
 
 # Default KV store (analogous to bbolt) — swapped later if needed
 sled = "0.34"

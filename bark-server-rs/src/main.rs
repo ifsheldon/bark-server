@@ -15,6 +15,8 @@ mod apns;
 mod db;
 #[cfg(not(feature = "sqlite"))]
 use db::sleddb::SledDb;
+#[cfg(feature = "sqlite")]
+use db::sqlitedb::SqliteDb;
 use db::DynDb;
 
 #[derive(Parser, Debug, Clone)]
@@ -47,6 +49,19 @@ struct Cli {
     /// Optional basic auth password
     #[arg(long, env = "BARK_SERVER_BASIC_AUTH_PASSWORD")]
     password: Option<String>,
+
+    /// APNs Team ID
+    #[arg(long, env = "BARK_APNS_TEAM_ID")]
+    apns_team_id: Option<String>,
+    /// APNs Key ID
+    #[arg(long, env = "BARK_APNS_KEY_ID")]
+    apns_key_id: Option<String>,
+    /// APNs Topic (bundle id), e.g., me.fin.bark
+    #[arg(long, env = "BARK_APNS_TOPIC")]
+    apns_topic: Option<String>,
+    /// APNs private key file (.p8 PEM)
+    #[arg(long, env = "BARK_APNS_PRIVATE_KEY_FILE")]
+    apns_private_key_file: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +116,7 @@ struct PushReq {
 #[derive(Clone)]
 struct AppState {
     db: DynDb,
+    apns: apns::ApnsConfig,
 }
 
 #[tokio::main]
@@ -114,16 +130,47 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    // initialize storage (sled by default; sqlite pending feature)
+    // initialize storage (sqlite if path provided & feature enabled, else sled)
     tracing::info!(addr=%cli.addr, data=%cli.data, "Starting bark-server-rs");
 
+    #[cfg(feature = "sqlite")]
+    let db: DynDb = if let Some(p) = cli.sqlite_path.as_ref() {
+        let path = std::path::Path::new(p);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        Arc::new(SqliteDb::open(path).await?)
+    } else {
+        let path = std::path::Path::new(&cli.data).join("bark_sled");
+        std::fs::create_dir_all(&path).ok();
+        Arc::new(SledDb::open(&path)?)
+    };
+
+    #[cfg(not(feature = "sqlite"))]
     let db: DynDb = {
         let path = std::path::Path::new(&cli.data).join("bark_sled");
         std::fs::create_dir_all(&path).ok();
         Arc::new(SledDb::open(&path)?)
     };
 
-    let state = AppState { db };
+    let apns_cfg = if let (Some(team), Some(kid), Some(topic), Some(pkf)) = (
+        cli.apns_team_id.clone(),
+        cli.apns_key_id.clone(),
+        cli.apns_topic.clone(),
+        cli.apns_private_key_file.clone(),
+    ) {
+        let pem = std::fs::read_to_string(pkf)?;
+        apns::ApnsConfig {
+            team_id: team,
+            key_id: kid,
+            topic,
+            private_key_pem: pem,
+        }
+    } else {
+        apns::ApnsConfig::default()
+    };
+
+    let state = AppState { db, apns: apns_cfg };
 
     let core = Router::new()
         .route("/", get(|| async { "ok" }))
@@ -221,12 +268,43 @@ async fn push_handler(
         req.sound = q.remove("sound");
     }
 
-    // Batch push (skeleton)
+    // Batch push
     if let Some(keys) = req.device_keys.clone() {
         let mut results = Vec::with_capacity(keys.len());
         for k in keys {
             match state.db.device_token_by_key(&k).await {
-                Ok(_token) => results.push(serde_json::json!({"device_key": k, "code": 200})),
+                Ok(token) => {
+                    let msg = apns::PushMessage {
+                        id: req
+                            .ext
+                            .get("id")
+                            .and_then(|v| v.as_str().map(|s| s.to_string())),
+                        title: req.title.clone(),
+                        subtitle: req.subtitle.clone(),
+                        body: req.body.clone(),
+                        sound: req.sound.clone(),
+                        ext: req.ext.clone(),
+                    };
+                    let cfg = &state.apns;
+                    if cfg.team_id.is_empty()
+                        || cfg.key_id.is_empty()
+                        || cfg.topic.is_empty()
+                        || cfg.private_key_pem.is_empty()
+                    {
+                        results.push(serde_json::json!({"device_key": k, "code": 500, "message": "APNs is not configured"}));
+                    } else {
+                        match apns::send(cfg, &token, &msg).await {
+                            Ok(res) if res.status == 200 => results.push(serde_json::json!({"device_key": k, "code": 200})),
+                            Ok(res) => {
+                                if res.status == 410 || (res.status == 400 && res.reason.as_deref() == Some("BadDeviceToken")) {
+                                    let _ = state.db.save_device_token_by_key(Some(&k), "").await;
+                                }
+                                results.push(serde_json::json!({"device_key": k, "code": res.status, "message": res.reason.unwrap_or_else(|| "push failed".to_string())}));
+                            }
+                            Err(e) => results.push(serde_json::json!({"device_key": k, "code": 500, "message": e.to_string()})),
+                        }
+                    }
+                }
                 Err(e) => results.push(
                     serde_json::json!({"device_key": k, "code": 400, "message": e.to_string()}),
                 ),
@@ -261,12 +339,41 @@ async fn push_handler(
                 sound: req.sound,
                 ext: req.ext,
             };
-            let cfg = apns::ApnsConfig::default();
-            let _ = apns::send(&cfg, &token, &msg).await; // TODO: map result to HTTP status
-            (
-                StatusCode::NOT_IMPLEMENTED,
-                Json(CommonResp::failed(501, "push not implemented yet")),
-            )
+            let cfg = &state.apns;
+            if cfg.team_id.is_empty()
+                || cfg.key_id.is_empty()
+                || cfg.topic.is_empty()
+                || cfg.private_key_pem.is_empty()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(CommonResp::failed(500, "APNs is not configured")),
+                );
+            }
+            match apns::send(cfg, &token, &msg).await {
+                Ok(res) if res.status == 200 => (
+                    StatusCode::OK,
+                    Json(CommonResp::success(None::<serde_json::Value>)),
+                ),
+                Ok(res) => {
+                    if res.status == 410
+                        || (res.status == 400 && res.reason.as_deref() == Some("BadDeviceToken"))
+                    {
+                        let _ = state.db.save_device_token_by_key(Some(&key), "").await;
+                    }
+                    (
+                        StatusCode::from_u16(res.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                        Json(CommonResp::failed(
+                            res.status as i32,
+                            res.reason.unwrap_or_else(|| "push failed".to_string()),
+                        )),
+                    )
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(CommonResp::failed(500, format!("push failed: {}", e))),
+                ),
+            }
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,

@@ -1,4 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
@@ -20,8 +24,130 @@ pub struct PushMessage {
     pub ext: serde_json::Map<String, serde_json::Value>,
 }
 
-pub async fn send(_cfg: &ApnsConfig, _device_token: &str, _msg: &PushMessage) -> Result<()> {
-    // TODO: Build JWT (ES256), construct APNs request (HTTP/2), map push type and payload.
-    // Use reqwest with rustls + h2, set apns-topic, apns-push-type, and expiration headers.
-    todo!("APNs client not implemented yet")
+#[derive(Debug, Serialize)]
+struct Claims<'a> {
+    iss: &'a str,
+    iat: usize,
+}
+
+#[derive(Debug, Serialize, Default)]
+struct ApsAlert<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, Default)]
+struct Aps<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alert: Option<ApsAlert<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sound: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    badge: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<&'a str>,
+    #[serde(rename = "mutable-content", skip_serializing_if = "Option::is_none")]
+    mutable_content: Option<i32>,
+    #[serde(rename = "content-available", skip_serializing_if = "Option::is_none")]
+    content_available: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, Default)]
+struct Payload<'a> {
+    aps: Aps<'a>,
+    #[serde(flatten)]
+    ext: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApnsErrorBody {
+    reason: Option<String>,
+}
+
+pub struct ApnsResult {
+    pub status: u16,
+    pub reason: Option<String>,
+}
+
+pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Result<ApnsResult> {
+    // Build ES256 JWT with team_id as iss, key_id as kid
+    let header = Header {
+        alg: Algorithm::ES256,
+        kid: Some(cfg.key_id.clone()),
+        ..Default::default()
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as usize;
+    let claims = Claims {
+        iss: cfg.team_id.as_str(),
+        iat: now,
+    };
+    let key = EncodingKey::from_ec_pem(cfg.private_key_pem.as_bytes())
+        .context("invalid APNs private key")?;
+    let jwt = encode(&header, &claims, &key).context("failed to encode APNs JWT")?;
+
+    // Determine push type and build payload
+    let delete_flag = msg.ext.get("delete").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_i64().map(|n| if n == 1 { "1" } else { "0" }))
+    }) == Some("1");
+    let empty_alert = msg.title.as_deref().unwrap_or("").is_empty()
+        && msg.subtitle.as_deref().unwrap_or("").is_empty()
+        && msg.body.as_deref().unwrap_or("").is_empty();
+    let background = delete_flag || empty_alert;
+
+    let mut aps = Aps::default();
+    if background {
+        aps.content_available = Some(1);
+    } else {
+        let alert = ApsAlert {
+            title: msg.title.as_deref(),
+            subtitle: msg.subtitle.as_deref(),
+            body: msg.body.as_deref(),
+        };
+        aps.alert = Some(alert);
+        aps.sound = msg.sound.as_deref();
+        aps.mutable_content = Some(1);
+        if let Some(serde_json::Value::String(group)) = msg.ext.get("group") {
+            aps.thread_id = Some(group);
+        }
+    }
+
+    let payload = Payload {
+        aps,
+        ext: msg.ext.clone(),
+    };
+
+    // APNs endpoint
+    let url = format!("https://api.push.apple.com/3/device/{}", device_token);
+    let client = Client::builder()
+        .http2_prior_knowledge()
+        .http2_keep_alive_timeout(Duration::from_secs(30))
+        .build()?;
+    let push_type = if background { "background" } else { "alert" };
+    let resp = client
+        .post(&url)
+        .header("authorization", format!("bearer {}", jwt))
+        .header("apns-topic", &cfg.topic)
+        .header("apns-push-type", push_type)
+        .json(&payload)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    let reason = if status != StatusCode::OK {
+        let body: Option<ApnsErrorBody> = resp.json().await.ok();
+        body.and_then(|b| b.reason)
+    } else {
+        None
+    };
+    Ok(ApnsResult {
+        status: status.as_u16(),
+        reason,
+    })
 }
