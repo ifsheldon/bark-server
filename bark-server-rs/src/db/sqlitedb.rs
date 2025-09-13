@@ -90,3 +90,40 @@ impl Database for SqliteDb {
         Ok(k)
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn test_sqlite_crud() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bark_test.sqlite");
+        let db = SqliteDb::open(&path).await.unwrap();
+
+        let key = db.save_device_token_by_key(None, "tok1").await.unwrap();
+        assert!(!key.is_empty());
+
+        let tok = db.device_token_by_key(&key).await.unwrap();
+        assert_eq!(tok, "tok1");
+
+        let key2 = db
+            .save_device_token_by_key(Some(&key), "tok2")
+            .await
+            .unwrap();
+        assert_eq!(key2, key);
+        let tok = db.device_token_by_key(&key).await.unwrap();
+        assert_eq!(tok, "tok2");
+
+        let cnt = db.count_all().await.unwrap();
+        assert_eq!(cnt, 1);
+
+        let _ = db
+            .save_device_token_by_key(Some(&key), "")
+            .await
+            .unwrap();
+        let err = db.device_token_by_key(&key).await.err().unwrap();
+        assert!(err.to_string().contains("invalid"));
+    }
+}

@@ -25,6 +25,7 @@ serde_with = "3"
 
 [dev-dependencies]
 tempfile = "3"
+tower = "0.5"
 
 # Default KV store (analogous to bbolt) — swapped later if needed
 sled = "0.34"

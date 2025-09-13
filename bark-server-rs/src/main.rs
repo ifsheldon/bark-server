@@ -196,6 +196,40 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::{Body, to_bytes}, http::Request};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    fn test_router_with_tmpdb() -> Router {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(SledDb::open(dir.path()).unwrap()) as DynDb;
+        let state = AppState { db, apns: apns::ApnsConfig::default() };
+        Router::new().route("/register", post(register_handler)).with_state(state)
+    }
+
+    #[tokio::test]
+    async fn test_register_endpoint() {
+        let app = test_router_with_tmpdb();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/register")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"device_token":"tok-xyz"}"#))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v.get("code").unwrap(), 200);
+        let data = v.get("data").unwrap();
+        assert!(!data.get("device_key").unwrap().as_str().unwrap().is_empty());
+    }
+}
+
 async fn info_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
     let devices = state.db.count_all().await.unwrap_or(0);
     Json(serde_json::json!({
