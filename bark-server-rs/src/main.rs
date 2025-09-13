@@ -1,11 +1,12 @@
 use axum::http::StatusCode;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     routing::{get, post},
     Json, Router,
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -198,12 +199,65 @@ async fn register_handler(
 }
 
 async fn push_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<PushReq>,
+    State(state): State<AppState>,
+    Query(mut q): Query<HashMap<String, String>>, // merge query into body
+    Json(mut req): Json<PushReq>,
 ) -> (StatusCode, Json<CommonResp<serde_json::Value>>) {
-    // TODO: resolve device_key -> token, build APNs payload, send via HTTP/2
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(CommonResp::failed(501, "push not implemented yet")),
-    )
+    // Merge query into req for simple fields if missing
+    if req.device_key.is_none() {
+        req.device_key = q.remove("device_key");
+    }
+    if req.title.is_none() {
+        req.title = q.remove("title");
+    }
+    if req.subtitle.is_none() {
+        req.subtitle = q.remove("subtitle");
+    }
+    if req.body.is_none() {
+        req.body = q.remove("body");
+    }
+    if req.sound.is_none() {
+        req.sound = q.remove("sound");
+    }
+
+    // Batch push (skeleton)
+    if let Some(keys) = req.device_keys.clone() {
+        let mut results = Vec::with_capacity(keys.len());
+        for k in keys {
+            match state.db.device_token_by_key(&k).await {
+                Ok(_token) => results.push(serde_json::json!({"device_key": k, "code": 200})),
+                Err(e) => results.push(
+                    serde_json::json!({"device_key": k, "code": 400, "message": e.to_string()}),
+                ),
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(CommonResp::success(Some(serde_json::json!(results)))),
+        );
+    }
+
+    // Single push lookup
+    let key = match req.device_key {
+        Some(k) if !k.is_empty() => k,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(CommonResp::failed(400, "device key is empty")),
+            )
+        }
+    };
+    match state.db.device_token_by_key(&key).await {
+        Ok(_token) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(CommonResp::failed(501, "push not implemented yet")),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(CommonResp::failed(
+                400,
+                format!("failed to get device token: {}", e),
+            )),
+        ),
+    }
 }
