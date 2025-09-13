@@ -1,0 +1,209 @@
+use axum::http::StatusCode;
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Json, Router,
+};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+mod db;
+#[cfg(not(feature = "sqlite"))]
+use db::sleddb::SledDb;
+use db::DynDb;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "bark-server-rs",
+    version,
+    about = "Rust port of Bark push server"
+)]
+struct Cli {
+    /// Server listen address
+    #[arg(long, env = "BARK_SERVER_ADDRESS", default_value = "0.0.0.0:8080")]
+    addr: String,
+
+    /// URL prefix (e.g., /)
+    #[arg(long, env = "BARK_SERVER_URL_PREFIX", default_value = "/")]
+    url_prefix: String,
+
+    /// Data directory for KV store (sled)
+    #[arg(long, env = "BARK_SERVER_DATA_DIR", default_value = "/data")]
+    data: String,
+
+    /// SQLite file path. If set, enables sqlx/sqlite (future feature)
+    #[arg(long, env = "BARK_SERVER_SQLITE_PATH")]
+    sqlite_path: Option<String>,
+
+    /// Optional basic auth user
+    #[arg(long, env = "BARK_SERVER_BASIC_AUTH_USER")]
+    user: Option<String>,
+
+    /// Optional basic auth password
+    #[arg(long, env = "BARK_SERVER_BASIC_AUTH_PASSWORD")]
+    password: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CommonResp<T = serde_json::Value> {
+    code: i32,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
+    timestamp: i64,
+}
+
+impl<T> CommonResp<T> {
+    fn success(data: Option<T>) -> Self {
+        Self {
+            code: 200,
+            message: "success".into(),
+            data,
+            timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+    fn failed(code: i32, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: msg.into(),
+            data: None,
+            timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RegisterReq {
+    device_key: Option<String>,
+    device_token: Option<String>,
+    // legacy compatibility
+    key: Option<String>,
+    devicetoken: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PushReq {
+    device_key: Option<String>,
+    device_keys: Option<Vec<String>>, // batch
+    title: Option<String>,
+    subtitle: Option<String>,
+    body: Option<String>,
+    sound: Option<String>,
+    #[serde(flatten)]
+    ext: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    db: DynDb,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let cli = Cli::parse();
+
+    // initialize storage (sled by default; sqlite pending feature)
+    tracing::info!(addr=%cli.addr, data=%cli.data, "Starting bark-server-rs");
+
+    let db: DynDb = {
+        let path = std::path::Path::new(&cli.data).join("bark_sled");
+        std::fs::create_dir_all(&path).ok();
+        Arc::new(SledDb::open(&path)?)
+    };
+
+    let state = AppState { db };
+
+    let core = Router::new()
+        .route("/", get(|| async { "ok" }))
+        .route(
+            "/ping",
+            get(|| async { Json(CommonResp::<serde_json::Value>::success(None)) }),
+        )
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/info", get(info_handler))
+        .route("/register", post(register_handler))
+        .route("/push", post(push_handler))
+        .with_state(state);
+
+    let app = if cli.url_prefix == "/" {
+        core
+    } else {
+        Router::new().nest(&cli.url_prefix, core)
+    };
+
+    let addr: SocketAddr = cli.addr.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn info_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let devices = state.db.count_all().await.unwrap_or(0);
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": "dev",
+        "arch": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        "commit": "",
+        "devices": devices
+    }))
+}
+
+async fn register_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterReq>,
+) -> (StatusCode, Json<CommonResp<serde_json::Value>>) {
+    let token = req.device_token.or(req.devicetoken);
+    if token.as_deref().unwrap_or("").is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommonResp::failed(400, "device token is empty")),
+        );
+    }
+    // persist key->token, generate key if missing
+    let device_key = match state
+        .db
+        .save_device_token_by_key(
+            req.device_key.or(req.key).as_deref(),
+            token.as_deref().unwrap(),
+        )
+        .await
+    {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(CommonResp::failed(
+                    500,
+                    format!("device registration failed: {}", e),
+                )),
+            )
+        }
+    };
+    let data = serde_json::json!({
+        "key": device_key,
+        "device_key": device_key,
+        "device_token": token.unwrap(),
+    });
+    (StatusCode::OK, Json(CommonResp::success(Some(data))))
+}
+
+async fn push_handler(
+    State(_state): State<AppState>,
+    Json(_req): Json<PushReq>,
+) -> (StatusCode, Json<CommonResp<serde_json::Value>>) {
+    // TODO: resolve device_key -> token, build APNs payload, send via HTTP/2
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(CommonResp::failed(501, "push not implemented yet")),
+    )
+}
