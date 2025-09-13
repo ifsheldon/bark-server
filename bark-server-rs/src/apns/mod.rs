@@ -76,6 +76,33 @@ pub struct ApnsResult {
     pub reason: Option<String>,
 }
 
+// Helpers for unit testing logic against Go behavior
+pub(crate) fn is_delete(msg: &PushMessage) -> bool {
+    msg.ext.get("delete").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_i64().map(|n| if n == 1 { "1" } else { "0" }))
+    }) == Some("1")
+}
+
+pub(crate) fn is_empty_alert(msg: &PushMessage) -> bool {
+    msg.title.as_deref().unwrap_or("").is_empty()
+        && msg.subtitle.as_deref().unwrap_or("").is_empty()
+        && msg.body.as_deref().unwrap_or("").is_empty()
+}
+
+pub(crate) fn lowercased_stringified_ext(ext: &serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for (k, v) in ext.iter() {
+        let key = k.to_lowercase();
+        let val = match v {
+            serde_json::Value::String(s) => serde_json::Value::String(s.clone()),
+            _ => serde_json::Value::String(v.to_string()),
+        };
+        out.insert(key, val);
+    }
+    out
+}
+
 pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Result<ApnsResult> {
     // Build ES256 JWT with team_id as iss, key_id as kid
     let header = Header {
@@ -93,13 +120,8 @@ pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Re
     let jwt = encode(&header, &claims, &key).context("failed to encode APNs JWT")?;
 
     // Determine push type and build payload
-    let delete_flag = msg.ext.get("delete").and_then(|v| {
-        v.as_str()
-            .or_else(|| v.as_i64().map(|n| if n == 1 { "1" } else { "0" }))
-    }) == Some("1");
-    let empty_alert = msg.title.as_deref().unwrap_or("").is_empty()
-        && msg.subtitle.as_deref().unwrap_or("").is_empty()
-        && msg.body.as_deref().unwrap_or("").is_empty();
+    let delete_flag = is_delete(msg);
+    let empty_alert = is_empty_alert(msg);
     // Follow Go behavior: background only for delete; empty alerts become a visible alert with default body
     let background = delete_flag;
 
@@ -126,17 +148,7 @@ pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Re
         }
     }
 
-    // Lowercase custom keys and stringify values (Go: pl.Custom(strings.ToLower(k), fmt.Sprintf("%v", v)))
-    let mut ext_map = serde_json::Map::new();
-    for (k, v) in msg.ext.iter() {
-        let key = k.to_lowercase();
-        let val = match v {
-            serde_json::Value::String(s) => serde_json::Value::String(s.clone()),
-            _ => serde_json::Value::String(v.to_string()),
-        };
-        ext_map.insert(key, val);
-    }
-    let payload = Payload { aps, ext: ext_map };
+    let payload = Payload { aps, ext: lowercased_stringified_ext(&msg.ext) };
 
     // APNs endpoint
     let url = format!("https://api.push.apple.com/3/device/{}", device_token);
@@ -171,4 +183,29 @@ pub async fn send(cfg: &ApnsConfig, device_token: &str, msg: &PushMessage) -> Re
         status: status.as_u16(),
         reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_delete_and_empty() {
+        let mut msg = PushMessage { id: None, title: None, subtitle: None, body: None, sound: None, ext: serde_json::Map::new() };
+        assert!(is_empty_alert(&msg));
+        msg.ext.insert("delete".into(), serde_json::json!(1));
+        assert!(is_delete(&msg));
+        msg.ext.insert("delete".into(), serde_json::json!("0"));
+        assert!(!is_delete(&msg));
+    }
+
+    #[test]
+    fn test_lowercase_and_stringify_ext() {
+        let mut m = serde_json::Map::new();
+        m.insert("Group".into(), serde_json::json!("A"));
+        m.insert("Count".into(), serde_json::json!(42));
+        let out = lowercased_stringified_ext(&m);
+        assert_eq!(out.get("group").unwrap(), &serde_json::json!("A"));
+        assert_eq!(out.get("count").unwrap(), &serde_json::json!("42"));
+    }
 }

@@ -59,3 +59,41 @@ impl Database for SledDb {
         Ok(k)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn test_sleddb_crud() {
+        let dir = TempDir::new().unwrap();
+        let db = SledDb::open(dir.path()).unwrap();
+
+        // create new
+        let key = db.save_device_token_by_key(None, "tok1").await.unwrap();
+        assert!(!key.is_empty());
+
+        // fetch
+        let tok = db.device_token_by_key(&key).await.unwrap();
+        assert_eq!(tok, "tok1");
+
+        // update existing
+        let key2 = db
+            .save_device_token_by_key(Some(&key), "tok2")
+            .await
+            .unwrap();
+        assert_eq!(key2, key);
+        let tok = db.device_token_by_key(&key).await.unwrap();
+        assert_eq!(tok, "tok2");
+
+        // count
+        let cnt = db.count_all().await.unwrap();
+        assert_eq!(cnt, 1);
+
+        // clear token -> treated as invalid
+        let _ = db.save_device_token_by_key(Some(&key), "").await.unwrap();
+        let err = db.device_token_by_key(&key).await.err().unwrap();
+        assert!(err.to_string().contains("invalid"));
+    }
+}
